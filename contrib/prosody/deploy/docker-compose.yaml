@@ -1,0 +1,53 @@
+# Prosody for people and xmpp-mcp agents, on a host whose web server owns port 80.
+# See README.md. In short:
+#
+#   cp .env.example .env            # then edit
+#   docker compose up -d --build
+#   docker compose logs -f          # first start waits for certificates
+
+name: xmpp-server
+
+services:
+  prosody:
+    build:
+      context: .
+      additional_contexts:
+        # Where mod_auth_xmpp_mcp.lua is. The parent inside the xmpp-mcp
+        # repository; set XMPP_MCP_MODULE_DIR when this directory is copied
+        # elsewhere (e.g. "." with the module copied alongside).
+        module: ${XMPP_MCP_MODULE_DIR:-..}
+    image: xmpp-mcp-prosody:13.0
+    restart: unless-stopped
+    environment:
+      JABBER_DOMAIN: ${JABBER_DOMAIN:?set JABBER_DOMAIN in .env}
+      AGENT_DOMAIN: ${AGENT_DOMAIN:?set AGENT_DOMAIN in .env}
+      MUC_DOMAIN: ${MUC_DOMAIN:?set MUC_DOMAIN in .env}
+      # A second set of names served beside the first, during a rename.
+      JABBER_DOMAIN_2: ${JABBER_DOMAIN_2:-}
+      AGENT_DOMAIN_2: ${AGENT_DOMAIN_2:-}
+      MUC_DOMAIN_2: ${MUC_DOMAIN_2:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_STAGING: ${ACME_STAGING:-0}
+      ACME_SERVER: ${ACME_SERVER:-}
+      PROSODY_ADMINS: ${PROSODY_ADMINS:-}
+      XMPP_MCP_REVOKED_HOSTS: ${XMPP_MCP_REVOKED_HOSTS:-}
+      S2S_ALLOWED_DOMAINS: ${S2S_ALLOWED_DOMAINS:-}
+      EVERYONE_ROOM: ${EVERYONE_ROOM:-}
+    ports:
+      - "5222:5222"                         # XMPP clients (STARTTLS, required)
+      - "5269:5269"                         # server-to-server, S2S_ALLOWED_DOMAINS only
+      - "127.0.0.1:${ACME_PORT:-8480}:80"   # ACME HTTP-01 only, via Apache
+    volumes:
+      - ./secrets:/etc/prosody/secrets      # the master key — back it up
+      - letsencrypt:/etc/letsencrypt        # certbot account + certificates
+      - data:/var/lib/prosody               # accounts, archives, rooms
+    healthcheck:
+      test: ["CMD-SHELL", "prosodyctl shell 'server:version()' >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10m                     # the first start waits for certificates
+
+volumes:
+  letsencrypt:
+  data:

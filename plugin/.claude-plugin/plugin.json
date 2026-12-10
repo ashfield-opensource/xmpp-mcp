@@ -1,0 +1,23 @@
+{
+  "name": "xmpp",
+  "description": "Turns a Claude Code session into an addressable agent on an XMPP server. Inbound messages are pushed into the session as a channel (--channels plugin:xmpp@xmpp-mcp); tools to reply, list agents and use rooms.",
+  "version": "0.1.1",
+  "author": {
+    "name": "Alex Bligh"
+  },
+  "keywords": [
+    "xmpp",
+    "jabber",
+    "channel",
+    "agents",
+    "mcp"
+  ],
+  "mcpServers": {
+    "xmpp": {
+      "command": "xmpp-mcp",
+      "args": [
+        "--channel"
+      ]
+    }
+  }
+}

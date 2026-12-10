@@ -342,3 +342,299 @@ def _wait_for_rest_api(handle: OpenfireHandle, timeout: float) -> None:
             last = str(exc)
         time.sleep(1.0)
     raise RuntimeError(f"REST API never returned JSON — last: {last}")
+
+
+# --- agent labs: ejabberd or Prosody (channel / identity / relay suites) -----
+#
+# The `agents` suites need a server where each agent gets its own identity
+# without anyone creating accounts by hand. Two labs provide that, differently:
+#
+# * ejabberd (default): open XEP-0077 registration + one shared password,
+#   plain-text c2s. Simple; lab-only security.
+# * Prosody (--xmpp-lab prosody): the production shape — agents on their own
+#   virtual host with host-scoped derived credentials (no accounts at all),
+#   humans on ordinary password accounts, TLS required and verified.
+#
+# The same tests run against either; a LabHandle hides the differences. The
+# ejabberd lab binds the Openfire lab's ports, so its tests are dropped when
+# Openfire tests are selected too; Prosody (port 5322) coexists with both.
+
+
+class LabHandle:
+    """What the agent suites need from a lab."""
+
+    name: str
+    host = "127.0.0.1"
+    c2s_port: int
+    domain = "xmpp.test"               # humans
+    agent_domain: str                  # agents
+    muc_service = "conference.xmpp.test"
+    humans = ("alice", "bob", "carol")
+
+    def room_jid(self, name: str) -> str:
+        return f"{name}@{self.muc_service}"
+
+    def raw(self, name: str) -> RawXMPPClient:
+        """A human's plain XMPP client (the other side of conversations)."""
+        return RawXMPPClient(f"{name}@{self.domain}", f"{name}pw", self.host, self.c2s_port)
+
+    def agent_env(self) -> dict[str, str]:
+        """Environment for an xmpp-mcp agent in this lab (JID template left to the caller)."""
+        raise NotImplementedError
+
+    def agent_cli(self) -> list[str]:
+        return []
+
+    @property
+    def relay_jid(self) -> str:
+        raise NotImplementedError
+
+    def relay_settings(self, **kw: object):
+        raise NotImplementedError
+
+    def restart(self) -> None:
+        raise NotImplementedError
+
+
+_EJ_COMPOSE = _COMPOSE_DIR / "ejabberd" / "docker-compose.yml"
+_EJ_CONTAINER = "xmpp-mcp-ej-1"
+
+
+class EjabberdHandle(LabHandle):
+    name = "ejabberd"
+    c2s_port = 5222
+    agent_domain = "xmpp.test"
+    container = _EJ_CONTAINER
+    # Every agent account self-registers (XEP-0077) with this password.
+    agent_password = "agentpw"
+    accounts = {n: Account(n, f"{n}pw") for n in ("alice", "bob", "carol", "webhook")}
+
+    def agent_env(self) -> dict[str, str]:
+        return {
+            "XMPP_PASSWORD": self.agent_password,
+            "XMPP_HOST": self.host,
+            "XMPP_PORT": str(self.c2s_port),
+            "XMPP_TLS_INSECURE": "true",
+        }
+
+    def agent_cli(self) -> list[str]:
+        return ["--register"]
+
+    @property
+    def relay_jid(self) -> str:
+        return "webhook@xmpp.test"
+
+    def relay_settings(self, **kw: object):
+        from xmpp_mcp.webhook_relay import RelaySettings
+
+        return RelaySettings(  # type: ignore[call-arg]
+            _env_file=None, xmpp_jid=self.relay_jid, xmpp_password="webhookpw",
+            xmpp_host=self.host, xmpp_port=self.c2s_port, xmpp_tls_insecure=True, **kw,
+        )
+
+    def restart(self) -> None:
+        subprocess.run(["docker", "restart", self.container], check=True, capture_output=True)
+        _wait_for_ejabberd(self)
+
+
+class ProsodyHandle(LabHandle):
+    name = "prosody"
+    c2s_port = 5322
+    agent_domain = "agents.xmpp.test"
+
+    def __init__(self, lab) -> None:  # helpers.prosody_lab.ProsodyLab
+        self.lab = lab
+
+    def agent_env(self) -> dict[str, str]:
+        return {
+            # No password: derived per connect from this host's key.
+            "XMPP_HOST_KEY_FILE": str(self.lab.host_keys["lab"]),
+            "XMPP_CA_FILE": str(self.lab.ca_file),  # TLS verified, not skipped
+            "XMPP_HOST": self.host,
+            "XMPP_PORT": str(self.c2s_port),
+            # Humans live on the parent domain; let them through the gate.
+            "XMPP_CHANNEL_ALLOW": f"*@{self.agent_domain},*@{self.domain}",
+        }
+
+    @property
+    def relay_jid(self) -> str:
+        return f"webhook.lab@{self.agent_domain}"
+
+    def relay_settings(self, **kw: object):
+        from xmpp_mcp.webhook_relay import RelaySettings
+
+        return RelaySettings(  # type: ignore[call-arg]
+            _env_file=None, xmpp_jid=self.relay_jid,
+            xmpp_host_key_file=str(self.lab.host_keys["lab"]),
+            xmpp_ca_file=str(self.lab.ca_file),
+            xmpp_host=self.host, xmpp_port=self.c2s_port, **kw,
+        )
+
+    def restart(self) -> None:
+        from .helpers import prosody_lab
+
+        prosody_lab.restart()
+
+
+@pytest.hookimpl(trylast=True)  # after -m / -k have deselected what they will
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--xmpp-lab") != "ejabberd":
+        return  # Prosody listens on its own port: no clash with Openfire
+    agents = [i for i in items if i.get_closest_marker("agents")]
+    openfire_docker = [
+        i for i in items if i.get_closest_marker("docker") and not i.get_closest_marker("agents")
+    ]
+    if agents and openfire_docker:
+        config.hook.pytest_deselected(items=agents)
+        items[:] = [i for i in items if not i.get_closest_marker("agents")]
+
+
+def _container_running(name: str) -> bool:
+    r = subprocess.run(
+        ["docker", "inspect", name, "--format", "{{.State.Running}}"],
+        capture_output=True, text=True, check=False,
+    )
+    return r.stdout.strip() == "true"
+
+
+def _wait_for_ejabberd(handle: EjabberdHandle, timeout: float = 120) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r = subprocess.run(
+            ["docker", "inspect", handle.container, "--format", "{{.State.Health.Status}}"],
+            capture_output=True, text=True, check=False,
+        )
+        if r.stdout.strip() == "healthy":
+            _wait_for_tcp(handle.host, handle.c2s_port, timeout=60)
+            return
+        time.sleep(1.0)
+    raise RuntimeError(f"{handle.container} never became healthy")
+
+
+def _ejabberd_lab() -> Iterator[EjabberdHandle]:
+    handle = EjabberdHandle()
+    started_here = not _container_running(handle.container)
+    subprocess.run(
+        ["docker", "compose", "-f", str(_EJ_COMPOSE), "up", "-d"],
+        check=True, capture_output=True,
+    )
+    try:
+        _wait_for_ejabberd(handle)
+        for acct in handle.accounts.values():
+            # Idempotent: "already registered" is fine.
+            subprocess.run(
+                ["docker", "exec", handle.container, "ejabberdctl", "register",
+                 acct.username, handle.domain, acct.password],
+                capture_output=True, check=False,
+            )
+        yield handle
+    finally:
+        if started_here:
+            subprocess.run(
+                ["docker", "compose", "-f", str(_EJ_COMPOSE), "down", "-v"],
+                check=False, capture_output=True,
+            )
+
+
+def _prosody_lab() -> Iterator[ProsodyHandle]:
+    from .helpers import prosody_lab
+
+    started_here = not prosody_lab.container_running()
+    try:
+        yield ProsodyHandle(prosody_lab.up())
+    finally:
+        if started_here:
+            prosody_lab.down()
+
+
+@pytest.fixture(scope="session")
+def lab(request: pytest.FixtureRequest) -> Iterator[LabHandle]:
+    """The agent lab chosen by --xmpp-lab: reused if already running, else booted."""
+    which = request.config.getoption("--xmpp-lab")
+    yield from (_prosody_lab() if which == "prosody" else _ejabberd_lab())
+
+
+@pytest_asyncio.fixture
+async def spawn_agent(lab: LabHandle, tmp_path: Path):
+    """Factory: start a channel-mode xmpp-mcp subprocess as a fresh agent.
+
+    ``await spawn_agent("rev")`` → a started :class:`StdioMCP` whose JID is
+    ``rev-<random>.lab@<agent domain>``, with whatever credentials the lab
+    uses (a self-registered shared password on ejabberd, a key-derived one on
+    Prosody). Extra CLI args / env can be passed; ``channel=False`` starts it
+    in plain mode.
+
+    ``claude_name="Reviewer"`` instead runs the agent as if under a Claude
+    Code session of that name: it writes a session file into a private
+    CLAUDE_CONFIG_DIR and uses the canonical ``{session}.{host}`` JID. The
+    returned object's ``session_file`` can be edited to rename the session.
+    Every agent gets its own config dir, so none of them ever sees the Claude
+    Code session this test suite may itself be running under.
+
+    All agents are shut down at the end of the test.
+    """
+    import json
+    import uuid
+
+    from .helpers.stdio_mcp import StdioMCP
+
+    started: list[StdioMCP] = []
+
+    async def _spawn(
+        base: str,
+        *args: str,
+        channel: bool = True,
+        env: dict[str, str] | None = None,
+        name: str | None = None,
+        claude_name: str | None = None,
+    ) -> StdioMCP:
+        agent_name = name or f"{base}-{uuid.uuid4().hex[:6]}"
+        config_dir = tmp_path / f"claude-{agent_name}"
+        (config_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        agent_env = {
+            **lab.agent_env(),
+            "XMPP_JID": "{agent}.{host}@" + lab.agent_domain,
+            "XMPP_AGENT_HOST": "lab",
+            "XMPP_AGENT_ID": f"session-{agent_name}",
+            "CLAUDE_CONFIG_DIR": str(config_dir),
+            # Assertions compare the plain text; test_channel_e2e checks labels.
+            "XMPP_CHANNEL_LABEL_SENDER": "false",
+        }
+        cli = lab.agent_cli()
+        session_file = None
+        if claude_name is None:
+            cli += ["--agent-name", agent_name]
+            jid = f"{agent_name.lower()}.lab@{lab.agent_domain}"
+        else:
+            session_id = str(uuid.uuid4())
+            session_file = config_dir / "sessions" / "424242.json"
+            session_file.write_text(json.dumps({
+                "pid": 424242, "sessionId": session_id, "name": claude_name,
+                "nameSource": "auto", "status": "idle",
+            }))
+            del agent_env["XMPP_AGENT_ID"]
+            agent_env.update({
+                "XMPP_JID": "{session}.{host}@" + lab.agent_domain,
+                "CLAUDE_CODE_SESSION_ID": session_id,  # found by the session-ID scan
+                "XMPP_CLAUDE_SESSION_POLL": "0.5",
+            })
+            jid = f"{session_id}.lab@{lab.agent_domain}"
+            agent_name = claude_name
+        if channel:
+            cli.append("--channel")
+        # Channel agents open the way Claude Code does since 2.1.282: a
+        # 2026-07-28 probe first, which they must refuse (see keep_the_handshake).
+        proc = StdioMCP([*cli, *args], env={**agent_env, **(env or {})},
+                        cwd=tmp_path, probe_modern=channel)  # cwd: no stray .env
+        proc.agent_name = agent_name  # type: ignore[attr-defined]
+        proc.jid = jid  # type: ignore[attr-defined]
+        proc.session_file = session_file  # type: ignore[attr-defined]
+        await proc.start()
+        started.append(proc)
+        return proc
+
+    try:
+        yield _spawn
+    finally:
+        for proc in started:
+            await proc.close()

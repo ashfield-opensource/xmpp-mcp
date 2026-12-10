@@ -1,0 +1,122 @@
+{
+  "project": "xmpp-mcp",
+  "repo": "ashfield-common/xmpp-mcp",
+  "owner": "abligh",
+  "key_dir": "~/agent-keys/agent-forge",
+  "naming": {
+    "app_slug_suffix": "commonagent"
+  },
+  "agents": {
+    "XMPPEngineer": {
+      "app_id": 5111152,
+      "installation_id": 188304961
+    },
+    "AgentForgeReviewer": {
+      "app_id": 6057384,
+      "installation_id": 188989895,
+      "kind": "reviewer",
+      "slug": "agentforgereviewer",
+      "key": "AgentForgeReviewer.pem"
+    },
+    "AgentForgeEngineer": {
+      "app_id": 6057412,
+      "installation_id": 188989793,
+      "slug": "agentforgeengineer",
+      "key": "AgentForgeEngineer.pem"
+    }
+  },
+  "machinery": {
+    "Merger": {
+      "app_id": 6057391,
+      "installation_id": 188990003,
+      "slug": "agentforgemerger",
+      "key": "AgentForgeMerger.pem"
+    }
+  },
+  "merge": {
+    "merger": "Merger",
+    "ci_workflow": "",
+    "approval": "reviewer",
+    "own_head_green": true,
+    "stall_minutes": 30,
+    "stall_alert": {
+      "tell": [
+        "XMPPEngineer"
+      ],
+      "retell_minutes": 30
+    }
+  },
+  "checks": {
+    "context": "build-and-test",
+    "poster": "Merger",
+    "slots": 1,
+    "memory_max": "8G",
+    "step_timeout_minutes": 20,
+    "steps": [
+      {
+        "name": "test",
+        "run": [
+          "env",
+          "-u",
+          "GH_TOKEN",
+          "uv",
+          "run",
+          "--quiet",
+          "--extra",
+          "dev",
+          "pytest",
+          "-m",
+          "not docker and not integration",
+          "-q"
+        ]
+      }
+    ]
+  },
+  "relay": {
+    "url": "http://127.0.0.1:8788"
+  },
+  "router": {},
+  "receiver": {
+    "address": "0.0.0.0",
+    "port": 8794,
+    "path": "/xmpp-mcp-hook",
+    "secret_file": "~/.config/agent-forge/xmpp-mcp/receiver-secret",
+    "ticks": {
+      "pull_request": [
+        [
+          "forge-pr-check",
+          "--post"
+        ],
+        [
+          "forge-merger"
+        ]
+      ],
+      "pull_request_review": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "status": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "check_suite": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "push": [
+        [
+          "forge-merger"
+        ]
+      ]
+    },
+    "route": [
+      "forge-router",
+      "--send",
+      "--only",
+      "{items}"
+    ]
+  }
+}
