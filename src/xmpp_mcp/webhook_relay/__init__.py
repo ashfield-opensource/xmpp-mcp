@@ -46,6 +46,7 @@ from __future__ import annotations
 from .providers import GENERIC, PROVIDERS, Provider, detect
 from .relay import (
     VERBATIM_HEADER,
+    WAIT_HEADER,
     NameAmbiguous,
     NameNotFound,
     NameResolutionError,
@@ -65,7 +66,7 @@ from .stanza import format_body, format_verbatim, scrub, truncate_to_bytes, xml_
 
 __all__ = [
     "GENERIC", "PROVIDERS", "Provider", "detect",
-    "VERBATIM_HEADER", "NameAmbiguous", "NameNotFound", "NameResolutionError",
+    "VERBATIM_HEADER", "WAIT_HEADER", "NameAmbiguous", "NameNotFound", "NameResolutionError",
     "Outgoing", "UnsecuredRelay", "WebhookRelay", "check_secured", "serve",
     "Route", "RouteError", "load_routes", "parse_routes",
     "Routing", "RoutingError", "Target", "resolve_target", "resolve_targets",

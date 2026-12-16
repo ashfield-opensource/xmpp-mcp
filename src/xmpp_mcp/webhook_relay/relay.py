@@ -6,7 +6,7 @@ selected provider three things — is this request authentic, what is its
 delivery ID, and how should it be described.
 
 The HTTP handler validates, formats and **queues**, answering ``200 OK``
-immediately. A friendly name the caller gave explicitly is checked against
+immediately, unless the caller asks it to wait for the outcome. A friendly name the caller gave explicitly is checked against
 the directory room first, so a name nobody holds is a 404, not a queued
 message that fails later. A single worker drains the queue into XMPP once the session is
 up (joining target rooms on demand — XEP-0045 §7.4 only lets occupants
@@ -21,14 +21,15 @@ import logging
 import signal
 import ssl
 import uuid
-from collections import deque
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any
 
 from aiohttp import web
-from slixmpp import ClientXMPP
+from slixmpp import JID, ClientXMPP
 from slixmpp.exceptions import IqError, IqTimeout, PresenceError
+from slixmpp.xmlstream.handler import Callback
+from slixmpp.xmlstream.matcher import StanzaPath
 
 from ..agents import PresenceCache, idle_stamp
 from ..credentials import load_host_key
@@ -45,6 +46,13 @@ _RECONNECT_MAX = 30.0
 
 # Opt-in for a body delivered exactly as posted (text/plain only).
 VERBATIM_HEADER = "X-XMPP-Verbatim"
+# Opt-in to an answer that says whether the message went out: how many
+# seconds the caller is willing to wait for it.
+WAIT_HEADER = "X-XMPP-Wait"
+_WAIT_MAX = 60.0
+# How long after a stanza is on the wire a bounce may still turn a waiting
+# caller's answer into a failure.
+_BOUNCE_GRACE = 1.0
 
 
 class NameResolutionError(RuntimeError):
@@ -72,6 +80,17 @@ class Outgoing:
     payload_json: str | None = None
     provider: str = "generic"
     attempts: int = field(default=0)
+    # Done with None once the message has gone out and nothing has bounced,
+    # or with the reason it failed.
+    outcome: asyncio.Future[str | None] | None = None
+
+    def settle(self, error: str | None) -> None:
+        if self.outcome is not None and not self.outcome.done():
+            self.outcome.set_result(error)
+
+
+# Each target of one delivery as it was asked for, with its message's outcome.
+Outcomes = list[tuple[Target, "asyncio.Future[str | None]"]]
 
 
 class WebhookRelay:
@@ -99,11 +118,16 @@ class WebhookRelay:
         # so both reset when it restarts; `started` lets callers tell.
         self.started = datetime.now(timezone.utc)
         self._seen: dict[str, dict[str, datetime | None]] = {}
-        # Recently seen delivery IDs, newest last. A GitHub signature covers
+        # Recently seen delivery IDs, oldest first, each with its targets and
+        # their outcomes. One whose every target failed is forgotten. A GitHub signature covers
         # the body only — not the target — so without this a captured signed
         # delivery could be replayed at any JID, for ever.
-        self._seen_ids: deque[str] = deque(maxlen=settings.dedupe_size or 1)
+        self._seen_ids: dict[str, Outcomes] = {}
         self.duplicates = 0
+        # Messages whose outcome isn't known yet, by id, for bounces.
+        self._awaited: dict[str, Outgoing] = {}
+        # Rooms with a join in flight (see _route_join_error).
+        self._joining: set[str] = set()
 
         if not settings.xmpp_password and not settings.xmpp_host_key_file:
             raise ValueError("set WEBHOOK_XMPP_PASSWORD or WEBHOOK_XMPP_HOST_KEY_FILE")
@@ -133,6 +157,10 @@ class WebhookRelay:
         self.xmpp.add_event_handler("message_error", self._on_stanza_error)
         self.xmpp.add_event_handler("presence_error", self._on_stanza_error)
         self.xmpp.add_event_handler("groupchat_presence", self._on_room_presence)
+        self.xmpp.register_handler(Callback(
+            "webhook-relay join errors", StanzaPath("presence@type=error"),
+            self._route_join_error,
+        ))
 
     # --- XMPP lifecycle -------------------------------------------------------
 
@@ -192,6 +220,17 @@ class WebhookRelay:
     def _on_failed_auth(self, _event: Any) -> None:
         logger.error("XMPP authentication failed — check WEBHOOK_XMPP_JID / WEBHOOK_XMPP_PASSWORD")
 
+    def _route_join_error(self, pres: Any) -> None:
+        """Let a refused join fail at once, with its reason (CLAUDE.md #40).
+
+        join_muc_wait only hears errors that carry the MUC ``<x/>`` element;
+        Prosody's don't, so a members-only room looked like a 15 s timeout
+        with no reason, holding up every message queued behind it.
+        """
+        room = pres["from"].bare
+        if room in self._joining and pres.xml.find("{http://jabber.org/protocol/muc}x") is None:
+            self.xmpp.event(f"muc::{room}::presence-error", pres)
+
     def _on_stanza_error(self, stanza: Any) -> None:
         """Log every bounce, naming the message it refuses.
 
@@ -202,7 +241,16 @@ class WebhookRelay:
         peer = stanza["from"].bare
         condition = stanza["error"]["condition"]
         if stanza.name == "message":
-            logger.warning("Refused: %s %s (%s)", peer, stanza["id"] or "-", condition)
+            bounced = stanza["id"] or "-"
+            # Escaped and cut short: the id is whatever the peer sent back, so
+            # it could otherwise forge a log line.
+            logger.warning("Refused: %s %s (%s)", peer, repr(bounced[:128])[1:-1], condition)
+            item = self._awaited.get(bounced)
+            # A room's own bounce has no resource; one with a nick comes from
+            # an occupant, who has no say in whether the post went out.
+            if (item is not None and JID(item.target.jid).bare == peer
+                    and not (item.target.kind == "room" and stanza["from"].resource)):
+                item.settle(f"refused: {condition}")
         if peer in self._rooms:
             logger.warning("Error from %s (%s); will re-join before the next delivery",
                            peer, condition)
@@ -285,9 +333,13 @@ class WebhookRelay:
             except Exception as exc:  # noqa: BLE001 - one bad webhook must not stop the worker
                 self.failed += 1
                 logger.error("Delivery of %s to %s failed: %s", item.msg_id, item.target.jid, exc)
+                item.settle(str(exc) or type(exc).__name__)
                 return False
             if await self._flushed():
                 self.sent += 1
+                # Without holding up the queue: the bounce, if any, settles it
+                # first.
+                asyncio.get_running_loop().call_later(_BOUNCE_GRACE, item.settle, None)
                 return True
             logger.warning(
                 "Stream dropped while sending %s (attempt %d/%d); retrying after reconnect",
@@ -296,6 +348,7 @@ class WebhookRelay:
         self.failed += 1
         logger.error("Giving up on %s to %s after %d attempts",
                      item.msg_id, item.target.jid, tries)
+        item.settle("the XMPP connection kept dropping")
         return False
 
     async def _flushed(self, timeout: float = 10.0) -> bool:
@@ -319,12 +372,18 @@ class WebhookRelay:
     async def _ensure_joined(self, room: str) -> None:
         if room in self._rooms:
             return
+        self._joining.add(room)
         try:
             await self.xmpp.plugin["xep_0045"].join_muc_wait(
                 room, self.settings.xmpp_nick, maxstanzas=0, timeout=15
             )
         except (PresenceError, IqError, IqTimeout, asyncio.TimeoutError) as exc:
-            raise RuntimeError(f"could not join {room}: {exc}") from exc
+            # str() of a timeout is empty, so it would say nothing.
+            reason = (exc.condition if isinstance(exc, (PresenceError, IqError))
+                      else "no answer from the room")
+            raise RuntimeError(f"could not join {room}: {reason}") from exc
+        finally:
+            self._joining.discard(room)
         self._rooms.add(room)
 
     @property
@@ -441,6 +500,16 @@ class WebhookRelay:
                 {"error": f"{VERBATIM_HEADER} needs Content-Type: text/plain"}, status=400)
         if verbatim and not text.strip():
             return web.json_response({"error": "empty message"}, status=400)
+        wait = 0.0
+        if WAIT_HEADER in request.headers:
+            try:
+                wait = float(request.headers[WAIT_HEADER])
+            except ValueError:
+                wait = 0.0
+            if not 0 < wait <= _WAIT_MAX:  # NaN fails this too
+                return web.json_response(
+                    {"error": f"{WAIT_HEADER} must be a number of seconds, "
+                              f"above 0 and at most {_WAIT_MAX:g}"}, status=400)
         payload: Any = None
         # Verbatim text is never parsed: a body that happens to look like JSON
         # is still just text, and can't carry an envelope.
@@ -482,6 +551,11 @@ class WebhookRelay:
         if dedupe and delivery_id in self._seen_ids:
             self.duplicates += 1
             logger.warning("Dropped duplicate delivery %s", delivery_id)
+            if wait:
+                # "Duplicate" alone would read as success whatever became of
+                # the first one, so say what did.
+                return await self._answer_outcomes(
+                    {"id": delivery_id, "duplicate": True}, self._seen_ids[delivery_id], wait)
             return web.json_response({"status": "duplicate", "id": delivery_id})
         msg_id = delivery_id or uuid.uuid4().hex
 
@@ -510,20 +584,78 @@ class WebhookRelay:
         # Only now is the delivery accepted, so only now is its ID "seen":
         # recorded earlier, a refused request's retry would be answered
         # "duplicate" and taken for a success.
-        if dedupe:
-            self._seen_ids.append(delivery_id)
+        outcomes: Outcomes = []
         for i, target in enumerate(routing.targets):
             # One stanza per target; ids stay unique but share the delivery ID.
             item_id = msg_id if len(routing.targets) == 1 else f"{msg_id}-{i + 1}"
-            self.enqueue(Outgoing(target=target, body=body, msg_id=item_id,
-                                  payload_json=container, provider=provider.name))
-        return web.json_response({
+            item = Outgoing(target=target, body=body, msg_id=item_id,
+                            payload_json=container, provider=provider.name,
+                            outcome=asyncio.get_running_loop().create_future())
+            self._track(item)
+            self.enqueue(item)
+            outcomes.append((target, item.outcome))
+        if dedupe:
+            self._remember(delivery_id, outcomes)
+        answer: dict[str, Any] = {
             "status": "queued",
             "id": msg_id,
             "routed_by": routing.how,
             **({"routes": list(routing.routes)} if routing.routes else {}),
             "targets": [{"to": t.jid, "kind": t.kind} for t in routing.targets],
-        })
+        }
+        if not wait:
+            return web.json_response(answer)
+        return await self._answer_outcomes(answer, outcomes, wait)
+
+    def _track(self, item: Outgoing) -> None:
+        """Let a bounce find ``item`` until its outcome is known."""
+        self._awaited[item.msg_id] = item
+
+        def forget(_outcome: Any) -> None:
+            if self._awaited.get(item.msg_id) is item:
+                del self._awaited[item.msg_id]
+
+        assert item.outcome is not None
+        item.outcome.add_done_callback(forget)
+
+    def _remember(self, delivery_id: str, outcomes: Outcomes) -> None:
+        """Drop repeats of ``delivery_id``, unless nothing of it goes out."""
+        self._seen_ids[delivery_id] = outcomes
+        while len(self._seen_ids) > self.settings.dedupe_size:
+            del self._seen_ids[next(iter(self._seen_ids))]
+
+        def forget_if_all_failed(_outcome: Any) -> None:
+            if (self._seen_ids.get(delivery_id) is outcomes
+                    and all(o.done() and o.result() is not None for _, o in outcomes)):
+                del self._seen_ids[delivery_id]
+
+        for _, outcome in outcomes:
+            outcome.add_done_callback(forget_if_all_failed)
+
+    async def _answer_outcomes(
+        self, answer: dict[str, Any], outcomes: Outcomes, wait: float,
+    ) -> web.Response:
+        """Wait for ``outcomes``, then answer with each target's and the whole's.
+
+        ``failed`` if any failed, else ``pending`` if any is still undecided
+        (it stays queued and may yet go out), else ``sent``.
+        """
+        await asyncio.wait([o for _, o in outcomes], timeout=wait)
+        targets = []
+        for target, outcome in outcomes:
+            entry = {"to": target.jid, "kind": target.kind}
+            if not outcome.done():
+                entry["status"] = "pending"
+            elif (error := outcome.result()) is not None:
+                entry.update(status="failed", error=error)
+            else:
+                entry["status"] = "sent"
+            targets.append(entry)
+        seen = {entry["status"] for entry in targets}
+        status = next(s for s in ("failed", "pending", "sent") if s in seen)
+        return web.json_response(
+            {**answer, "status": status, "targets": targets},
+            status={"sent": 200, "failed": 502, "pending": 504}[status])
 
     async def handle_directory(self, request: web.Request) -> web.Response:
         """The agents in the directory room: who, and busy or idle since when.

@@ -539,3 +539,228 @@ def test_another_occupant_leaving_keeps_the_room() -> None:
     relay._rooms.add(ROOM)
     relay._on_room_presence(_self_unavailable(relay, 307))  # someone else kicked
     assert ROOM in relay._rooms
+
+
+def test_a_bounced_id_cannot_forge_a_log_line(caplog: pytest.LogCaptureFixture) -> None:
+    relay = WebhookRelay(_settings())
+    caplog.set_level("WARNING")
+    relay._on_stanza_error(_stanza(relay, (
+        f'<message xmlns="jabber:client" from="{AGENT}" to="webhook@xmpp.test/r" '
+        f'type="error" id="x&#10;Relayed {"y" * 300}"><error type="cancel">'
+        '<gone xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>')))
+    [record] = [r for r in caplog.records if "Refused" in r.getMessage()]
+    assert "\n" not in record.getMessage()
+    assert len(record.getMessage()) < 250
+
+
+# --- a refused join says why, at once ---------------------------------------
+
+
+async def test_a_refused_join_gives_its_reason_without_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prosody's refusal has no MUC element, so slixmpp's waiter misses it."""
+    from slixmpp.xmlstream.matcher import StanzaPath
+    relay = WebhookRelay(_settings())
+    refusal = _stanza(relay, (
+        f'<presence xmlns="jabber:client" from="{ROOM}/relay" to="webhook@xmpp.test/r" '
+        'type="error"><error type="auth">'
+        '<registration-required xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/>'
+        '</error></presence>'))
+    assert StanzaPath("presence@type=error").match(refusal)
+
+    def send_presence(*_a: Any, **_k: Any) -> None:
+        asyncio.get_running_loop().call_soon(relay._route_join_error, refusal)
+
+    monkeypatch.setattr(relay.xmpp, "send", send_presence)
+    monkeypatch.setattr(relay.xmpp, "send_presence", send_presence)
+    with pytest.raises(RuntimeError, match="could not join .*: registration-required"):
+        await asyncio.wait_for(relay._ensure_joined(ROOM), timeout=3)
+    assert not relay._joining and ROOM not in relay._rooms
+
+
+# --- a caller that waits for the outcome ------------------------------------
+
+
+WAIT = {"X-XMPP-Wait": "5"}
+
+
+@pytest_asyncio.fixture
+async def waiting(
+    relay_client: Any, monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[tuple[WebhookRelay, TestClient, dict[str, str]]]:
+    """A relay with its worker running; ``bad`` scripts a target's failure."""
+    relay, client = relay_client
+    monkeypatch.setattr("xmpp_mcp.webhook_relay.relay._BOUNCE_GRACE", 0.05)
+    bad: dict[str, str] = {}
+
+    async def deliver(item: Outgoing) -> None:
+        how = bad.get(item.target.jid)
+        if how == "bounce":
+            relay._on_stanza_error(_stanza(relay, (
+                f'<message xmlns="jabber:client" from="{item.target.jid}" '
+                f'to="webhook@xmpp.test/r" type="error" id="{item.msg_id}">'
+                '<error type="cancel"><service-unavailable '
+                'xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>')))
+        elif how:
+            raise RuntimeError(how)
+
+    async def flushed(timeout: float = 10.0) -> bool:
+        return True
+
+    monkeypatch.setattr(relay, "_deliver", deliver)
+    monkeypatch.setattr(relay, "_flushed", flushed)
+    relay.online.set()
+    worker = asyncio.get_running_loop().create_task(relay._run_worker())
+    try:
+        yield relay, client, bad
+    finally:
+        worker.cancel()
+
+
+async def test_waiting_says_sent(waiting: Any) -> None:
+    relay, client, _ = waiting
+    resp = await client.post(f"/agent/{AGENT}", data="hi", headers=WAIT)
+    assert resp.status == 200
+    answer = await resp.json()
+    assert answer["status"] == "sent"
+    assert answer["targets"] == [{"to": AGENT, "kind": "agent", "status": "sent"}]
+    assert relay._awaited == {}
+
+
+@pytest.mark.parametrize(("how", "error"), [
+    ("could not join it: registration-required", "could not join it: registration-required"),
+    ("bounce", "refused: service-unavailable"),
+])
+async def test_waiting_says_failed_and_why(waiting: Any, how: str, error: str) -> None:
+    relay, client, bad = waiting
+    bad[ROOM] = how
+    resp = await client.post(f"/room/{ROOM}", data="hi", headers=WAIT)
+    assert resp.status == 502
+    answer = await resp.json()
+    assert answer["status"] == "failed"
+    assert answer["targets"][0]["error"] == error
+    assert relay._awaited == {}
+
+
+async def test_an_occupants_error_is_not_the_rooms(relay_client: Any) -> None:
+    relay, _ = relay_client
+    item = Outgoing(Target("room", ROOM), "b", "m2",
+                    outcome=asyncio.get_running_loop().create_future())
+    relay._track(item)
+    for sender, done in ((f"{ROOM}/mallory", False), (ROOM, True)):
+        relay._on_stanza_error(_stanza(relay, (
+            f'<message xmlns="jabber:client" from="{sender}" to="webhook@xmpp.test/r" '
+            'type="error" id="m2"><error type="auth">'
+            '<forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>')))
+        assert item.outcome is not None and item.outcome.done() is done
+
+
+async def test_waiting_gives_up_in_time(waiting: Any) -> None:
+    relay, client, _ = waiting
+    relay.online.clear()
+    resp = await client.post(
+        f"/agent/{AGENT}", data="hi", headers={"X-XMPP-Wait": "0.1"})
+    assert resp.status == 504
+    assert (await resp.json())["targets"][0]["status"] == "pending"
+
+
+async def test_a_failed_delivery_can_be_retried_under_its_id(waiting: Any) -> None:
+    _, client, bad = waiting
+    headers = {**WAIT, "X-Webhook-Delivery": "d1"}
+    bad[AGENT] = "bounce"
+    assert (await client.post(f"/agent/{AGENT}", data="hi", headers=headers)).status == 502
+    del bad[AGENT]
+    resp = await client.post(f"/agent/{AGENT}", data="hi", headers=headers)
+    assert (await resp.json())["status"] == "sent"
+    resp = await client.post(f"/agent/{AGENT}", data="hi", headers=headers)
+    assert resp.status == 200
+    assert await resp.json() == {
+        "id": "d1", "duplicate": True, "status": "sent",
+        "targets": [{"to": AGENT, "kind": "agent", "status": "sent"}]}
+
+
+async def test_a_retry_of_an_undecided_delivery_is_told_so(waiting: Any) -> None:
+    relay, client, _ = waiting
+    relay.online.clear()
+    headers = {"X-XMPP-Wait": "0.1", "X-Webhook-Delivery": "d2"}
+    for _ in range(2):
+        resp = await client.post(f"/agent/{AGENT}", data="hi", headers=headers)
+        assert resp.status == 504
+        assert (await resp.json())["status"] == "pending"
+    relay.online.set()  # the one message goes out; the retry hears of it
+    resp = await client.post(
+        f"/agent/{AGENT}", data="hi", headers={**headers, "X-XMPP-Wait": "5"})
+    assert (resp.status, (await resp.json())["status"]) == (200, "sent")
+    assert relay.sent == 1
+
+
+async def test_a_failure_after_the_504_frees_the_id(waiting: Any) -> None:
+    relay, client, bad = waiting
+    relay.online.clear()
+    bad[AGENT] = "gone"
+    headers = {"X-XMPP-Wait": "0.1", "X-Webhook-Delivery": "d3"}
+    assert (await client.post(f"/agent/{AGENT}", data="hi", headers=headers)).status == 504
+    relay.online.set()
+    while relay.failed == 0:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
+    del bad[AGENT]
+    resp = await client.post(f"/agent/{AGENT}", data="hi", headers={**headers, **WAIT})
+    answer = await resp.json()
+    assert (resp.status, answer["status"]) == (200, "sent")
+    assert "duplicate" not in answer
+
+
+async def test_a_partly_sent_delivery_is_not_sent_again(waiting: Any) -> None:
+    relay, _, bad = waiting
+    loop = asyncio.get_running_loop()
+    ok, failed = loop.create_future(), loop.create_future()
+    relay._remember("d4", [(Target("agent", AGENT), ok), (Target("room", ROOM), failed)])
+    failed.set_result("refused: forbidden")
+    ok.set_result(None)
+    await asyncio.sleep(0)
+    assert "d4" in relay._seen_ids
+
+
+async def test_an_exception_without_text_is_still_a_failure(
+    waiting: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay, client, _ = waiting
+
+    async def deliver(item: Outgoing) -> None:
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(relay, "_deliver", deliver)
+    resp = await client.post(f"/agent/{AGENT}", data="hi", headers=WAIT)
+    assert resp.status == 502
+    assert (await resp.json())["targets"][0]["error"] == "TimeoutError"
+
+
+async def test_only_so_many_ids_are_remembered() -> None:
+    relay = WebhookRelay(_settings(dedupe_size=2))
+    for n in range(3):
+        outcome = asyncio.get_running_loop().create_future()
+        relay._remember(str(n), [(Target("agent", AGENT), outcome)])
+    assert list(relay._seen_ids) == ["1", "2"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "61", "nan", "soon", ""])
+async def test_a_bad_wait_is_400(relay_client: Any, value: str) -> None:
+    relay, client = relay_client
+    resp = await client.post(
+        f"/agent/{AGENT}", data="hi", headers={"X-XMPP-Wait": value})
+    assert resp.status == 400
+    assert relay.queue.empty()
+
+
+async def test_a_bounce_from_someone_else_settles_nothing(relay_client: Any) -> None:
+    relay, _ = relay_client
+    item = Outgoing(Target("agent", AGENT), "b", "m1",
+                    outcome=asyncio.get_running_loop().create_future())
+    relay._awaited["m1"] = item
+    relay._on_stanza_error(_stanza(relay, (
+        '<message xmlns="jabber:client" from="mallory@evil.test" to="webhook@xmpp.test/r" '
+        'type="error" id="m1"><error type="cancel">'
+        '<gone xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>')))
+    assert item.outcome is not None and not item.outcome.done()

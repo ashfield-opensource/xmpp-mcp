@@ -528,12 +528,34 @@ as soon as the message is queued, whether or not XMPP is currently connected.
 `routed_by` is `explicit`, `envelope`, `routes` (with the matching rules'
 names) or `default`. A repeated delivery ID (`X-GitHub-Delivery`,
 `X-Gitlab-Event-UUID`, or `X-Webhook-Delivery` / `X-Request-Id` for generic
-senders) answers `{"status":"duplicate"}` without queuing anything. Errors: `400` (no or invalid target, invalid JSON, verbatim
+senders) answers `{"status":"duplicate"}` without queuing anything, unless
+every message of the first one failed: then it is delivered afresh. Errors: `400` (no or invalid target, invalid JSON, verbatim
 without `text/plain` or with an empty body), `401` (auth), `403` (target not
 in `WEBHOOK_ALLOWED_TARGETS`), `404` / `409` (a name nobody or several hold),
 `413` (body too large), `503` (queue full, or the directory not loaded yet).
 "Queued" is not "delivered": delivery is at-most-once and the queue does not
-survive a relay restart. `GET /healthz` reports connection state and counters.
+survive a relay restart.
+
+**Waiting for the outcome.** A sender that must know, such as an alert script,
+adds `X-XMPP-Wait: <seconds>` (above 0, at most 60). The answer then comes once
+every target is decided, or when that time is up, with a `status` for each
+target and an `error` for a failed one:
+
+| HTTP | `status` | Meaning |
+|---|---|---|
+| `200` | `sent` | Every message went out, and none bounced within a second |
+| `502` | `failed` | At least one failed: a room that can't be joined (say `registration-required`, for a members-only room), a bounce, or a name that no longer resolves |
+| `504` | `pending` | Time ran out first. The message is still queued and may yet go out |
+
+Give each message a delivery ID, so that a retry is safe: while the first is
+undecided, or once any of it went out, a retry that waits sends nothing and
+gets the first one's outcome, with `"duplicate": true`. Without an ID, a retry
+after a `504` can send the message twice.
+
+"Sent" still doesn't mean that anyone read it. `curl -f` fails on `502` and
+`504`.
+
+`GET /healthz` reports connection state and counters.
 
 **`GET /directory`** lists the agents in `WEBHOOK_DIRECTORY_ROOM`: who is in
 the fleet, and busy or idle since when. It needs the same credential as a
