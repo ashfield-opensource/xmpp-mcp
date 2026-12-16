@@ -142,7 +142,7 @@ tests/integration/       # docker-based E2E (two labs available — see below)
 plugin/                  #   the channel can be approved (--channels
                          #   plugin:xmpp@xmpp-mcp) instead of the dev flag
                          # (the long-lived-agent supervisor that uses it is its
-                         #   own repo: github.com/abligh/claude-agent-supervisor)
+                         #   own repo: github.com/ashfield-opensource/claude-agent-supervisor)
 
 contrib/prosody/         # optional: mod_auth_xmpp_mcp.lua (server half of
                          #   credentials.py) + README — deployment material,

@@ -114,8 +114,8 @@ list, and then sessions load it with `--channels`: no warning dialog, which
 matters for anything restarted unattended.
 
 ```bash
-uv tool install "xmpp-mcp[webhook] @ git+https://github.com/abligh/xmpp-mcp@xmpp-channels"
-git clone --branch xmpp-channels https://github.com/abligh/xmpp-mcp.git ~/.local/share/xmpp-mcp-src
+uv tool install "xmpp-mcp[webhook] @ git+https://github.com/ashfield-opensource/xmpp-mcp@main"
+git clone --branch main https://github.com/ashfield-opensource/xmpp-mcp.git ~/.local/share/xmpp-mcp-src
 claude plugin marketplace add ~/.local/share/xmpp-mcp-src
 claude plugin install xmpp@xmpp-mcp --scope local     # installs it; enable it where wanted
 ```
@@ -147,7 +147,7 @@ sessions can use the tools but receive no pushes.
 **Headless / always-on agents.** Events only arrive while the session is
 open, so run the agent in a persistent process: a tmux/screen pane,
 a systemd unit, or a container's main process. For a fleet,
-[claude-agent-supervisor](https://github.com/abligh/claude-agent-supervisor)
+[claude-agent-supervisor](https://github.com/ashfield-opensource/claude-agent-supervisor)
 runs one Remote Control agent per directory under systemd, with any channels
 (`AGENTS_CHANNELS=plugin:xmpp@xmpp-mcp`), resuming each conversation across
 restarts, with nothing to record per agent.
