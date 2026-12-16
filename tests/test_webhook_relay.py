@@ -478,3 +478,64 @@ def test_main_allow_open_flag_reaches_the_settings(monkeypatch: pytest.MonkeyPat
     monkeypatch.chdir("/")
     webhook_relay.main(["--allow-open"])
     assert seen == {"allow_open": True}
+
+
+# --- refusals and removals are logged ---------------------------------------
+
+
+def _stanza(relay: WebhookRelay, xml: str) -> Any:
+    """Build an incoming stanza the way slixmpp would hand it to a handler."""
+    from slixmpp.stanza import Message, Presence
+    el = etree.fromstring(xml)
+    cls = Message if el.tag.endswith("message") else Presence
+    return cls(relay.xmpp, xml=el)
+
+
+def test_a_bounced_post_is_logged_with_its_id(caplog: pytest.LogCaptureFixture) -> None:
+    """A members-only room refuses after "Relayed" was logged; say so, by id."""
+    relay = WebhookRelay(_settings())
+    relay._rooms.add(ROOM)
+    caplog.set_level("WARNING")
+    relay._on_stanza_error(_stanza(relay, (
+        f'<message xmlns="jabber:client" from="{ROOM}" to="webhook@xmpp.test/r" '
+        'type="error" id="abc123"><error type="auth">'
+        '<forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>')))
+    assert f"Refused: {ROOM} abc123 (forbidden)" in caplog.text
+    assert ROOM not in relay._rooms  # re-joined, so a non-member's next post fails the join
+
+
+def test_a_bounced_direct_message_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A message to an agent the server doesn't know bounces too, and wasn't logged."""
+    relay = WebhookRelay(_settings())
+    caplog.set_level("WARNING")
+    relay._on_stanza_error(_stanza(relay, (
+        f'<message xmlns="jabber:client" from="{AGENT}" to="webhook@xmpp.test/r" '
+        'type="error" id="m9"><error type="cancel">'
+        '<service-unavailable xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/>'
+        '</error></message>')))
+    assert f"Refused: {AGENT} m9 (service-unavailable)" in caplog.text
+
+
+def _self_unavailable(relay: WebhookRelay, *codes: int) -> Any:
+    statuses = "".join(f'<status code="{c}"/>' for c in codes)
+    return _stanza(relay, (
+        f'<presence xmlns="jabber:client" from="{ROOM}/relay" to="webhook@xmpp.test/r" '
+        'type="unavailable"><x xmlns="http://jabber.org/protocol/muc#user">'
+        f'<item affiliation="none" role="none"/>{statuses}</x></presence>'))
+
+
+def test_removal_from_a_room_forgets_it(caplog: pytest.LogCaptureFixture) -> None:
+    """Removed when the room went members-only (322): re-join before the next post."""
+    relay = WebhookRelay(_settings())
+    relay._rooms.add(ROOM)
+    caplog.set_level("WARNING")
+    relay._on_room_presence(_self_unavailable(relay, 110, 322))
+    assert ROOM not in relay._rooms
+    assert f"Removed from {ROOM} (status 322)" in caplog.text
+
+
+def test_another_occupant_leaving_keeps_the_room() -> None:
+    relay = WebhookRelay(_settings())
+    relay._rooms.add(ROOM)
+    relay._on_room_presence(_self_unavailable(relay, 307))  # someone else kicked
+    assert ROOM in relay._rooms

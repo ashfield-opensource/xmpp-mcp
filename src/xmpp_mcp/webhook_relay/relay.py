@@ -165,6 +165,17 @@ class WebhookRelay:
 
     def _on_room_presence(self, pres: Any) -> None:
         """Keep the directory, and the relay's own timings, up to date."""
+        room = pres["from"].bare
+        if (pres["type"] == "unavailable" and room in self._rooms
+                and 110 in pres["muc"]["status_codes"]):
+            # Kicked, banned, or removed when the room went members-only
+            # (XEP-0045 307/301/321/322): the stream is fine, but a post now
+            # would bounce. Forget the room so the next delivery re-joins,
+            # and a refused join fails that delivery outright.
+            codes = sorted(pres["muc"]["status_codes"] - {110})
+            logger.warning("Removed from %s (status %s); will re-join before the next delivery",
+                           room, ",".join(map(str, codes)) or "none")
+            self._rooms.discard(room)
         self.directory.update(pres)
         key = pres["from"].full
         entry = self.directory.get(key)
@@ -182,11 +193,20 @@ class WebhookRelay:
         logger.error("XMPP authentication failed — check WEBHOOK_XMPP_JID / WEBHOOK_XMPP_PASSWORD")
 
     def _on_stanza_error(self, stanza: Any) -> None:
-        room = stanza["from"].bare
-        if room in self._rooms:
+        """Log every bounce, naming the message it refuses.
+
+        A bounce arrives after `_deliver` has logged "Relayed", so without
+        this line a refused post (a members-only room, an agent the server
+        doesn't know) would read as delivered.
+        """
+        peer = stanza["from"].bare
+        condition = stanza["error"]["condition"]
+        if stanza.name == "message":
+            logger.warning("Refused: %s %s (%s)", peer, stanza["id"] or "-", condition)
+        if peer in self._rooms:
             logger.warning("Error from %s (%s); will re-join before the next delivery",
-                           room, stanza["error"]["condition"])
-            self._rooms.discard(room)
+                           peer, condition)
+            self._rooms.discard(peer)
 
     def _on_disconnected(self, reason: Any) -> None:
         self.online.clear()
