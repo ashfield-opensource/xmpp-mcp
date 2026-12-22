@@ -57,6 +57,15 @@ def register(mcp: FastMCP) -> None:
             raise ToolError("message must not be empty")
         try:
             target = parse_jid(xmpp.resolve_address(to), "reply address")
+            label = get_settings(ctx).xmpp_account_label
+            if label and not xmpp.is_joined(target.bare) and not xmpp.has_heard_from(target):
+                raise ToolError(
+                    f"Nothing has come from {target.bare} on this account "
+                    f"({label}, {get_settings(ctx).xmpp_jid}) since it started. If you "
+                    "are answering a message from your other account, use that "
+                    "server's reply tool. To write from this one anyway, use "
+                    "send_message."
+                )
             if not target.resource and xmpp.is_joined(target.bare):
                 xmpp.send_groupchat(target.bare, message, thread=thread)
                 kind = "groupchat"

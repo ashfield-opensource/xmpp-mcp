@@ -9,6 +9,12 @@
       "description": "Turns the session into an addressable XMPP agent: inbound messages are pushed in as a channel; reply, list_agents and room tools. Needs the xmpp-mcp command installed.",
       "category": "development",
       "source": "./plugin"
+    },
+    {
+      "name": "xmpp2",
+      "description": "A second XMPP account for the same session, beside the xmpp plugin: its settings are XMPP2_JID, XMPP2_HOST_KEY_FILE and so on. Needs the xmpp-mcp command installed.",
+      "category": "development",
+      "source": "./plugin2"
     }
   ]
 }

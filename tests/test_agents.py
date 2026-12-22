@@ -187,3 +187,41 @@ async def test_list_agents_omits_self_and_rooms(monkeypatch: pytest.MonkeyPatch)
     c._roster_jids = {"bot@xmpp.test", ROOM}
     _fake_room(c, monkeypatch, {"me-elsewhere": "bot@xmpp.test/other"})
     assert c.list_agents() == []
+
+
+# --- reply with two accounts --------------------------------------------------
+
+
+async def _reply(c: XMPPClient, to: str) -> Any:
+    from types import SimpleNamespace
+
+    from fastmcp import FastMCP
+
+    from xmpp_mcp.tools import CTX_SETTINGS, CTX_XMPP, agents
+
+    mcp: FastMCP = FastMCP("t")
+    agents.register(mcp)
+    tool = await mcp.get_tool("reply")
+    ctx = SimpleNamespace(lifespan_context={CTX_XMPP: c, CTX_SETTINGS: c._settings})
+    return await tool.fn(ctx, to=to, message="hi")
+
+
+@pytest.mark.parametrize("label", [None, "own"])
+async def test_reply_from_a_labelled_account_needs_a_message_first(
+    label: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastmcp.exceptions import ToolError
+
+    c = _client(xmpp_account_label=label)
+    sent: list[str] = []
+    monkeypatch.setattr(c, "send_chat", lambda to, *_a, **_k: sent.append(to))
+    if label:
+        with pytest.raises(ToolError, match="other account"):
+            await _reply(c, "alice@xmpp.test/laptop")
+        assert sent == []
+    else:
+        await _reply(c, "alice@xmpp.test/laptop")
+    c._on_message(c.xmpp.make_message(mto="bot@xmpp.test", mfrom="alice@xmpp.test/phone",
+                                      mbody="hello", mtype="chat"))
+    await _reply(c, "alice@xmpp.test/laptop")
+    assert sent[-1] == "alice@xmpp.test/laptop"

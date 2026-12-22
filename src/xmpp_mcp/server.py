@@ -25,7 +25,7 @@ from .channel import (
     CHANNEL_CAPABILITY, ChannelBridge, ChannelSessionMiddleware, SenderGate,
     channel_instructions,
 )
-from .config import Settings, load_settings
+from .config import Settings, adopt_env_prefix, load_settings
 from .openfire_admin import OpenfireAdmin
 from .tools import (
     CTX_CHANNEL, CTX_OPENFIRE, CTX_SETTINGS, CTX_XMPP,
@@ -105,7 +105,8 @@ def create_server(**overrides: Any) -> FastMCP:
         experimental[CHANNEL_CAPABILITY] = {}
         instructions = (
             channel_instructions(settings.xmpp_jid, settings.display_name,
-                                 settings.xmpp_channel_label_sender)
+                                 settings.xmpp_channel_label_sender,
+                                 settings.xmpp_account_label)
             + "\n\n" + _BASE_INSTRUCTIONS
         )
 
@@ -220,6 +221,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--register", action="store_true", default=None,
         help="create the account via XEP-0077 in-band registration if missing (XMPP_REGISTER)",
     )
+    parser.add_argument(
+        "--env-prefix", metavar="PREFIX",
+        help="read this account's settings from PREFIX* instead of XMPP_*, e.g. "
+             "XMPP2_JID for --env-prefix XMPP2_: for a second account in one "
+             "session. Nothing of XMPP_* or .env is used",
+    )
     return parser.parse_args(argv)
 
 
@@ -243,6 +250,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if args.env_prefix is not None:
+        try:
+            adopt_env_prefix(args.env_prefix)
+        except ValueError as exc:
+            sys.exit(f"xmpp-mcp: {exc}")
+
     server = create_server(  # noqa: F841 - assigned below for clarity
         xmpp_channel=args.channel,
         xmpp_agent_name=args.agent_name,
@@ -250,6 +263,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         xmpp_auto_join=",".join(args.join) if args.join else None,
         xmpp_channel_allow=",".join(args.allow) if args.allow else None,
         xmpp_register=args.register,
+        # .env holds the first account's settings.
+        **({"_env_file": False} if args.env_prefix is not None else {}),
     )
     try:
         if transport == "http":

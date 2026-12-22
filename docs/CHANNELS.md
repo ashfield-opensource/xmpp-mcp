@@ -398,6 +398,48 @@ it). Don't enable open registration on a server reachable by untrusted parties.
   1 s doubling to 30 s, re-sends presence, and re-joins every room it was in
   (occupancy never survives a stream). The MCP session doesn't notice.
 
+## Two accounts in one session
+
+A session can be on two XMPP servers at once, for example while a group of
+agents moves from one to the other. It runs `xmpp-mcp` twice, once per account.
+Each has its own connection, allow list, rooms and tools, and pushes its own
+messages.
+
+The `xmpp` plugin is the first account, as before. The `xmpp2` plugin is the
+second, and reads its settings from `XMPP2_*`:
+
+```bash
+XMPP_JID='{session}.{host}@agents.example.com'
+XMPP_HOST_KEY_FILE=~/.config/xmpp-mcp/host.key
+XMPP_ACCOUNT_LABEL=shared
+XMPP2_JID='{session}.{host}@agents.example.org'
+XMPP2_HOST_KEY_FILE=~/.config/xmpp-mcp/host-org.key
+XMPP2_CHANNEL_ALLOW='*@agents.example.org'
+XMPP2_AUTO_JOIN=agents@conference.example.org
+XMPP2_ACCOUNT_LABEL=own
+
+claude --channels plugin:xmpp@xmpp-mcp plugin:xmpp2@xmpp-mcp \
+  --settings '{"enabledPlugins": {"xmpp@xmpp-mcp": true, "xmpp2@xmpp-mcp": true}}'
+```
+
+Add `xmpp2` to `allowedChannelPlugins` too.
+
+- **Nothing carries over.** The second account uses no `XMPP_*` or `OPENFIRE_*`
+  setting and no `.env`, so one account's password, host or allow list never
+  applies to the other. The exceptions belong to the session:
+  `XMPP_CLAUDE_SESSION`, `XMPP_CLAUDE_SESSION_POLL` and
+  `XMPP_BACKGROUND_SESSIONS`. Set `XMPP2_AGENT_HOST` as well if you set
+  `XMPP_AGENT_HOST`. A second account has no Openfire tools.
+- **Answering from the right account.** The tag's `source` says which account a
+  message came in on. Give both accounts an `ACCOUNT_LABEL`: each then tells
+  Claude which one it is, and its `reply` refuses an address it has had no
+  message from, instead of sending from the wrong one. `send_message` has no
+  such check.
+- **Join each room from one account only.** With both in a room, every message
+  there arrives twice.
+- **Without the plugin,** the same is `xmpp-mcp --channel --env-prefix XMPP2_`
+  as a second server, under any name and prefix.
+
 ## Sender gate
 
 An ungated channel is a prompt-injection path. Only senders matching
@@ -818,6 +860,8 @@ cross-host, revoked and plaintext credentials.
 | `XMPP_AUTO_JOIN` | `--join` (repeatable) | — | Rooms to join at startup and after reconnects |
 | `XMPP_CHANNEL_ALLOW` | `--allow` (repeatable) | `*@<own domain>` | Sender gate |
 | `XMPP_CHANNEL_LABEL_SENDER` | | `true` | Start pushed text with who sent it and where |
+| `XMPP_ACCOUNT_LABEL` | | | Names this account when the session has two; `reply` then refuses an address it has had no message from |
+| `<PREFIX>*` | `--env-prefix` | | Read every setting above from this prefix instead of `XMPP_` (a second account) |
 | `XMPP_REGISTER` | `--register` | `false` | XEP-0077 self-registration |
 
 Flags win over the environment, which wins over `.env`.

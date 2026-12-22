@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from xmpp_mcp.config import Settings
+from xmpp_mcp.config import Settings, adopt_env_prefix, load_settings
 
 _BASE = {"xmpp_jid": "bot@example.com", "xmpp_password": "secret"}
 
@@ -160,3 +163,55 @@ def test_nick_explicitness_survives_defaulting(monkeypatch: pytest.MonkeyPatch) 
     assert _settings(xmpp_agent_name="Rev", xmpp_nick="rev").nick_is_explicit is True
     monkeypatch.setenv("XMPP_NICK", "from-env")
     assert _settings(xmpp_agent_name="Rev").nick_is_explicit is True
+
+
+# --- a second account (--env-prefix) -----------------------------------------
+
+
+def test_env_prefix_takes_its_own_settings_and_nothing_of_the_first() -> None:
+    env = {"PATH": "/bin", "XMPP_JID": "a@one.test", "XMPP_PASSWORD": "one",
+           "XMPP_CHANNEL_ALLOW": "*@one.test", "OPENFIRE_SECRET_KEY": "k",
+           "XMPP_CLAUDE_SESSION": "off", "XMPP_MCP_TRANSPORT": "stdio",
+           "XMPP2_JID": "a@two.test", "XMPP2_HOST_KEY_FILE": "/two.key"}
+    adopt_env_prefix("XMPP2_", env)
+    assert {k: v for k, v in env.items() if not k.startswith("XMPP2_")} == {
+        "PATH": "/bin", "XMPP_CLAUDE_SESSION": "off", "XMPP_MCP_TRANSPORT": "stdio",
+        "XMPP_JID": "a@two.test", "XMPP_HOST_KEY_FILE": "/two.key"}
+
+
+def test_env_prefix_ignores_case_as_the_settings_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "environ", dict(os.environ) | {
+        "xmpp_password": "one", "Xmpp_Host": "one.host", "xmpp_host_key_file": "/one.key",
+        "xmpp_channel_allow": "*@one.test", "openfire_secret_key": "k",
+        "xmpp2_jid": "a@two.test", "XMPP2_PASSWORD": "two"})
+    adopt_env_prefix("XMPP2_")
+    got = load_settings(_env_file=False)
+    assert (got.xmpp_jid, got.xmpp_password) == ("a@two.test", "two")
+    assert (got.xmpp_host, got.xmpp_host_key_file, got.xmpp_channel_allow,
+            got.openfire_secret_key) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("prefix", ["", "XMPP2", "xmpp2_", "XMPP_", "XMPP_B_", "OPENFIRE_"])
+def test_env_prefix_refuses_an_ambiguous_prefix(prefix: str) -> None:
+    env = {"XMPP_JID": "a@one.test", f"{prefix}JID": "b@two.test"}
+    before = dict(env)
+    with pytest.raises(ValueError, match="--env-prefix"):
+        adopt_env_prefix(prefix, env)
+    assert env == before
+
+
+def test_env_prefix_without_a_jid_never_falls_back_to_the_first_account() -> None:
+    env = {"XMPP_JID": "a@one.test", "XMPP_PASSWORD": "one"}
+    with pytest.raises(ValueError, match="XMPP2_JID is not set"):
+        adopt_env_prefix("XMPP2_", env)
+
+
+def test_dotenv_is_not_read_for_a_second_account(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("XMPP_JID=a@one.test\nXMPP_PASSWORD=one\n")
+    monkeypatch.chdir(tmp_path)
+    assert load_settings().xmpp_jid == "a@one.test"
+    monkeypatch.setenv("XMPP_JID", "a@two.test")
+    with pytest.raises(ValueError, match="XMPP_PASSWORD"):
+        load_settings(_env_file=False)

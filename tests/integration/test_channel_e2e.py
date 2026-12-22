@@ -248,3 +248,42 @@ async def test_get_identity(spawn_agent, lab: LabHandle) -> None:
     assert me["agent_id"] == f"session-{agent.agent_name}"
     assert me["channel"] is True
     assert me["rooms"] == [{"room": room, "nick": agent.agent_name}]
+
+
+# --- two accounts in one session -------------------------------------------------
+
+
+async def test_two_accounts_in_one_session_stay_apart(spawn_agent, lab: LabHandle) -> None:
+    """The xmpp and xmpp2 plugins: two servers started with one environment.
+
+    Each gets only the messages for its own address, and `reply` on the wrong
+    one refuses instead of answering from the other address.
+    """
+    name = f"two-{uuid.uuid4().hex[:6]}"
+    second = {k.replace("XMPP_", "XMPP2_", 1): v for k, v in lab.agent_env().items()}
+    both = {
+        **second,
+        "XMPP2_JID": "{agent}-b.{host}@" + lab.agent_domain,
+        "XMPP2_AGENT_HOST": "lab",
+        "XMPP2_CHANNEL_LABEL_SENDER": "false",
+        "XMPP_ACCOUNT_LABEL": "one", "XMPP2_ACCOUNT_LABEL": "two",
+    }
+    one = await spawn_agent("two", name=name, env=both)
+    # A first account whose settings would not even connect: none may be used.
+    two = await spawn_agent("two", "--env-prefix", "XMPP2_", name=name, env={
+        **both, "XMPP_HOST": "127.0.0.9", "XMPP_PORT": "1", "XMPP_PASSWORD": "wrong"})
+    two_jid = f"{name}-b.lab@{lab.agent_domain}"
+    assert 'your "one" XMPP account' in one.initialize_result["instructions"]
+    assert 'your "two" XMPP account' in two.initialize_result["instructions"]
+    assert two_jid in two.initialize_result["instructions"]
+    async with lab.raw("alice") as alice:
+        alice.send_chat(two_jid, "to the second")
+        event = await two.next_event()
+        assert event["content"] == "to the second"
+        await one.assert_no_event(within=2.0)
+        answer = {"to": event["meta"]["reply_to"], "message": "hi"}
+        with pytest.raises(ToolCallError, match="other account"):
+            await one.call("reply", answer)
+        await two.call("reply", answer)
+        got = await alice.wait_for_message(timeout=5)
+    assert got.from_jid.startswith(two_jid + "/")

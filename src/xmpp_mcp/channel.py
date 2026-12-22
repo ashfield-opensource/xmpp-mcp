@@ -64,7 +64,8 @@ class ChannelNotification(BaseModel):
     params: ChannelNotificationParams
 
 
-def channel_instructions(jid: str, agent_name: str | None, labelled: bool = True) -> str:
+def channel_instructions(jid: str, agent_name: str | None, labelled: bool = True,
+                         account: str | None = None) -> str:
     """The ``instructions`` string Claude Code shows the model for this channel.
 
     Sent once, at initialize — so it states the canonical address, which
@@ -72,7 +73,13 @@ def channel_instructions(jid: str, agent_name: str | None, labelled: bool = True
     renamed later (``/rename``), and a name baked in here would go stale.
     """
     started = f" (friendly name at startup: {agent_name})" if agent_name else ""
-    return (
+    which = (
+        f"This is your \"{account}\" XMPP account; this session has another, on "
+        "another server with its own tools. Answer each message with the `reply` "
+        "tool of the server named in its tag's `source`: the other one would send "
+        "from the wrong address.\n"
+        if account else "")
+    return which + (
         f"Your address on an XMPP network shared with other agents and humans is "
         f"{jid}{started}. Your friendly name follows this Claude Code session's "
         "name and can change; call `get_identity` for the current one before "

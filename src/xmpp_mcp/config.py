@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import re
+from collections.abc import MutableMapping
 from typing import Self
 
 from pydantic import AliasChoices, Field, PrivateAttr, model_validator
@@ -146,6 +149,15 @@ class Settings(BaseSettings):
         description=(
             "Host name used for {host} and advertised to peers. Defaults to the "
             "short hostname — override it when container hostnames are random"
+        ),
+    )
+
+    xmpp_account_label: str | None = Field(
+        None,
+        description=(
+            "Short name for this account in a session that has more than one, "
+            "e.g. 'work'. Said in the instructions, and `reply` then refuses an "
+            "address this account has had no message from"
         ),
     )
 
@@ -306,12 +318,51 @@ def _split_csv(value: str | None) -> list[str]:
     return list(dict.fromkeys(p.strip() for p in value.split(",") if p.strip()))
 
 
+# Settings of the session or the process rather than of one account: a server
+# for a second account keeps them.
+_SHARED_SETTINGS = ("XMPP_CLAUDE_SESSION", "XMPP_CLAUDE_SESSION_POLL",
+                    "XMPP_BACKGROUND_SESSIONS")
+_PREFIX_RE = re.compile(r"[A-Z][A-Z0-9_]*_")
+
+
+def adopt_env_prefix(prefix: str, env: MutableMapping[str, str] | None = None) -> None:
+    """Make ``<prefix>JID`` and so on this process's ``XMPP_JID`` and so on.
+
+    One session can hold two accounts by running this server twice. Both
+    processes inherit the same environment, so the second reads its settings
+    under a prefix of its own (``XMPP2_``). The first account's ``XMPP_*`` and
+    ``OPENFIRE_*`` are removed rather than used as defaults: a password, host or
+    allow list of one account must never quietly apply to the other.
+    """
+    env = os.environ if env is None else env
+    if not _PREFIX_RE.fullmatch(prefix) or prefix.startswith(("XMPP_", "OPENFIRE_")):
+        raise ValueError(
+            f"--env-prefix {prefix!r}: use capitals, digits and _, ending in _, "
+            "and not starting with XMPP_ or OPENFIRE_ (for example XMPP2_)")
+    # Settings are read whatever the case of their names, so compare them so:
+    # an xmpp_password left behind would be used.
+    own = {k[len(prefix):].upper(): v for k, v in env.items()
+           if k.upper().startswith(prefix)}
+    if not own.get("JID"):
+        raise ValueError(f"--env-prefix {prefix}: {prefix}JID is not set")
+    for name in list(env):
+        upper = name.upper()
+        if upper.startswith(("XMPP_", "OPENFIRE_")) and upper not in _SHARED_SETTINGS \
+                and not upper.startswith("XMPP_MCP_"):
+            del env[name]
+    for name, value in own.items():
+        env["XMPP_" + name] = value
+
+
 def load_settings(**overrides: object) -> Settings:
     """Load settings from the environment. Raises if required XMPP_* vars are missing.
 
     ``overrides`` (field name → value, e.g. from command-line flags) take
     precedence over the environment and ``.env``. ``None`` values are ignored
-    so an unset CLI flag never masks an environment variable.
+    so an unset CLI flag never masks an environment variable. Pass
+    ``_env_file=False`` to leave ``.env`` unread.
     """
     given = {k: v for k, v in overrides.items() if v is not None}
+    if given.get("_env_file") is False:
+        given["_env_file"] = None
     return Settings(**given)  # type: ignore[arg-type]

@@ -179,6 +179,8 @@ class XMPPClient:
         self._ready: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._last_connect_error: Any = None
         self._inbox: deque[dict[str, Any]] = deque(maxlen=settings.xmpp_inbox_size)
+        # Bare JIDs (rooms and people) a message has come from (see has_heard_from).
+        self._heard_from: set[str] = set()
         self._joined_rooms: dict[str, str] = {}  # room bare JID -> nick in use
         # Every room this client has ever joined, including ones it has since
         # left or been dropped from. Lets tools tell "this JID is a room I am
@@ -720,6 +722,10 @@ class XMPPClient:
         cached = self.presence.get(occupant.full)
         return cached["real_jid"] if cached else None
 
+    def has_heard_from(self, jid: JID) -> bool:
+        """Whether a message has come from this person or room since startup."""
+        return jid.bare in self._heard_from
+
     def _on_message(self, msg: Any) -> None:
         # Direct chat/normal/headline stanzas and groupchat stanzas all land here.
         if msg["type"] not in ("chat", "normal", "headline", "groupchat") or not msg["body"]:
@@ -769,6 +775,7 @@ class XMPPClient:
             agent = cached.get("agent") if cached else None
             record["sender_name"] = (agent or {}).get("name") or None
         self._inbox.append(record)
+        self._heard_from.add(sender.bare)
 
         if not self._listeners:
             return

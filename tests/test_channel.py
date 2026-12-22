@@ -525,3 +525,45 @@ async def test_a_background_session_stays_off_xmpp(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("CLAUDE_CODE_SESSION_KIND", "interactive")
     monkeypatch.delenv("XMPP_BACKGROUND_SESSIONS")
     assert await create_server(xmpp_channel=True, xmpp_agent_name="Rev").list_tools()
+
+
+def test_instructions_name_the_account_only_when_labelled() -> None:
+    assert "account" not in channel_instructions("a@one.test", None)
+    assert channel_instructions("a@two.test", None, account="own").startswith(
+        'This is your "own" XMPP account; ')
+
+
+def test_the_second_accounts_plugin_uses_its_own_prefix() -> None:
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent
+    market = json.loads((root / ".claude-plugin/marketplace.json").read_text())
+    assert [p["name"] for p in market["plugins"]] == ["xmpp", "xmpp2"]
+    plugin = json.loads((root / "plugin2/.claude-plugin/plugin.json").read_text())
+    assert plugin["mcpServers"]["xmpp2"]["args"] == ["--channel", "--env-prefix", "XMPP2_"]
+
+
+def test_a_second_account_starts_from_its_own_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """As the xmpp2 plugin starts it, beside a first account and a .env."""
+    import os
+
+    from xmpp_mcp import server
+
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("XMPP_HOST=one.host\n")
+    os.environ.update({"XMPP_JID": "a@one.test", "XMPP_PASSWORD": "one",
+                       "XMPP2_JID": "a@two.test", "XMPP2_PASSWORD": "two",
+                       "XMPP2_ACCOUNT_LABEL": "own"})
+    seen: list[Any] = []
+    monkeypatch.setattr(server, "_make_lifespan", seen.append)
+    monkeypatch.setattr(server.FastMCP, "run", lambda *_a, **_k: None)
+    server.main(["--channel", "--env-prefix", "XMPP2_"])
+    (got,) = seen
+    assert (got.xmpp_jid, got.xmpp_password, got.xmpp_host) == ("a@two.test", "two", None)
+    del os.environ["XMPP2_JID"]
+    with pytest.raises(SystemExit, match="XMPP2_JID is not set"):
+        server.main(["--channel", "--env-prefix", "XMPP2_"])

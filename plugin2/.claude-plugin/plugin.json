@@ -1,0 +1,25 @@
+{
+  "name": "xmpp2",
+  "description": "A second XMPP account for a Claude Code session that has the xmpp plugin: its own channel (--channels plugin:xmpp2@xmpp-mcp) and tools, with settings read from XMPP2_* instead of XMPP_*.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Alex Bligh"
+  },
+  "keywords": [
+    "xmpp",
+    "jabber",
+    "channel",
+    "agents",
+    "mcp"
+  ],
+  "mcpServers": {
+    "xmpp2": {
+      "command": "xmpp-mcp",
+      "args": [
+        "--channel",
+        "--env-prefix",
+        "XMPP2_"
+      ]
+    }
+  }
+}
