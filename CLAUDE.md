@@ -299,6 +299,7 @@ Channel/agent mode adds `XMPP_CHANNEL`, `XMPP_AGENT_NAME`, `XMPP_AGENT_ID`,
   `TypedDict` directly from a FastMCP tool wraps it in a Pydantic root model
   on the client side (non-subscriptable); declare return type as
   `dict[str, Any]` while still building the typed shape internally.
+- **In the text of any GitHub issue or pull request, comments included, a reference to an issue or pull request in another repository MUST be its full HTTPS link,** for example `https://github.com/OWNER/REPO/issues/123`. A bare `#123` is only for the same repository, because GitHub links it to that repository's own number 123.
 
 ## Gotchas already learned (don't re-discover)
 
