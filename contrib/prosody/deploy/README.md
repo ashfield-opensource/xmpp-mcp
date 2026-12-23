@@ -47,14 +47,19 @@ of every one. `EVERYONE_ROOM=off` turns this off.
 A phone app that is closed can't hold a connection, so to deliver a message
 the server has to wake it: it sends a notification to the app vendor's push
 service, which passes it to Apple or Google. The notification carries no
-message text and no sender; the woken app fetches the message itself.
+message text and no sender (`push_notification_with_body` and
+`push_notification_with_sender` are set to `false` on the people's host,
+though both are the module's defaults); the woken app fetches the message
+itself.
 
 That hop is server-to-server XMPP, so `S2S_ALLOWED_DOMAINS` lists the push
 services this server may talk to — for Monal `eu.prod.push.monal-im.org`, for
 Conversations `p2.conversations.im`. `mod_s2s_whitelist` refuses every other
 domain in both directions: messages to other servers bounce with
 `not-allowed`, and a server claiming to be anything else is disconnected
-before it can authenticate. With the setting empty, server-to-server isn't
+before it can authenticate. A listed service must also prove its name with a
+certificate that verifies (`s2s_secure_auth`); dialback, which proves only
+control of DNS, isn't loaded. With the setting empty, server-to-server isn't
 loaded at all. Changes apply with `docker compose up -d`.
 
 To check push is working, send yourself a message while the app is closed,

@@ -52,12 +52,15 @@ modules_enabled = {
 -- (XEP-0357): the server wakes the app through its vendor's push service
 -- (Monal: eu.prod.push.monal-im.org), which it reaches over s2s. Every other
 -- domain is refused in both directions by mod_s2s_whitelist; with the list
--- empty, s2s is not loaded at all.
+-- empty, s2s is not loaded at all. A listed peer must also prove its name
+-- with a certificate that verifies (s2s_secure_auth): no dialback, which
+-- proves only control of DNS, so a spoofed or hijacked name gets nowhere.
 local s2s_allowed = list(ENV_S2S_ALLOWED_DOMAINS)
 if #s2s_allowed > 0 then
-	modules_enabled:append({ "s2s_whitelist"; "dialback"; "s2s_bidi" })
+	modules_enabled:append({ "s2s_whitelist"; "s2s_bidi" })
 	s2s_whitelist = s2s_allowed
 	s2s_require_encryption = true
+	s2s_secure_auth = true
 else
 	modules_disabled = { "s2s" }
 end
@@ -103,8 +106,11 @@ local function serve(jabber_domain, agent_domain, muc_domain)
 		agent_roster_agents_host = agent_domain
 		-- Push notifications for people's phones (XEP-0357). A push carries no
 		-- message text and no sender: it only wakes the app, which then fetches
-		-- the message over its own connection.
+		-- the message over its own connection. Both are mod_cloud_notify's
+		-- defaults, set here so that a change of default can't send either.
 		modules_enabled = { "cloud_notify"; agent_roster }
+		push_notification_with_body = false
+		push_notification_with_sender = false
 
 	VirtualHost (agent_domain)
 		agent_roster_people_host = jabber_domain
