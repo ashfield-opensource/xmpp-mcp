@@ -113,9 +113,15 @@ plugin, `xmpp`, whose server is the installed `xmpp-mcp` in channel mode
 list, and then sessions load it with `--channels`: no warning dialog, which
 matters for anything restarted unattended.
 
+Install one commit you have chosen, by its full hash, never a branch: a branch
+moves, and the next install would bring in code nobody on your side has read.
+Use the same commit for the tool and the plugin, and update by naming a new one.
+
 ```bash
-uv tool install "xmpp-mcp[webhook] @ git+https://github.com/ashfield-opensource/xmpp-mcp@main"
-git clone --branch main https://github.com/ashfield-opensource/xmpp-mcp.git ~/.local/share/xmpp-mcp-src
+COMMIT=<full 40-character commit hash>
+uv tool install "xmpp-mcp[webhook] @ git+https://github.com/ashfield-opensource/xmpp-mcp@$COMMIT"
+git clone --no-checkout https://github.com/ashfield-opensource/xmpp-mcp.git ~/.local/share/xmpp-mcp-src
+git -C ~/.local/share/xmpp-mcp-src checkout --detach "$COMMIT"
 claude plugin marketplace add ~/.local/share/xmpp-mcp-src
 claude plugin install xmpp@xmpp-mcp --scope local     # installs it; enable it where wanted
 ```

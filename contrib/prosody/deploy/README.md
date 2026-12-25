@@ -103,8 +103,10 @@ then look for `Push notifications enabled` and any s2s errors in
    auth module, which the build takes from `XMPP_MCP_MODULE_DIR` (default
    `..`, right inside the repository). Outside, either copy
    `mod_auth_xmpp_mcp.lua` alongside and set `XMPP_MCP_MODULE_DIR=.`, or
-   point it into an xmpp-mcp checkout, so a `git pull` there picks up module
-   changes on the next `docker compose build`. Leave `ACME_STAGING=1` for the first start.
+   point it into an xmpp-mcp checkout: the next `docker compose build` then
+   takes the module from the commit checked out there. Keep that checkout on a
+   commit you have chosen (`git checkout --detach <hash>`), not on a branch.
+   Leave `ACME_STAGING=1` for the first start.
 
 3. **Start.**
 
