@@ -155,6 +155,19 @@ then look for `Push notifications enabled` and any s2s errors in
 
 ## Running it
 
+* **After every restart**, log in anew and send yourself a message. A running
+  container, or an answer on port 5222, doesn't show that anybody can log in:
+  with a broken TLS setting Prosody starts and then offers no TLS, which every
+  client requires. From outside, for each client domain:
+
+  ```bash
+  openssl s_client -starttls xmpp -xmpphost jabber.example.com \
+    -connect jabber.example.com:5222 \
+    -verify_return_error -verify_hostname jabber.example.com </dev/null
+  ```
+
+  It has to say `Verification: OK`. Then the login, with any client that
+  wasn't connected before.
 * **Renewal** runs inside the container twice a day. certbot renews within 30
   days of expiry, and Prosody reloads the new certificates in place, so
   connections aren't dropped.

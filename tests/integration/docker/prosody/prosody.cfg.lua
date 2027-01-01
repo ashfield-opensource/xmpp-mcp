@@ -31,6 +31,8 @@ authentication = "internal_hashed"
 storage = "internal"
 
 ssl = {
+	-- As in contrib/prosody/deploy: post-quantum hybrid first.
+	curveslist = { "X25519MLKEM768", "X25519", "P-384", "P-256", "P-521" };
 	certificate = "/etc/prosody/certs/lab.crt";
 	key = "/etc/prosody/certs/lab.key";
 }

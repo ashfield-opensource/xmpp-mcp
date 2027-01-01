@@ -65,6 +65,16 @@ else
 	modules_disabled = { "s2s" }
 end
 
+-- Key exchange for TLS. Prosody's own list has no post-quantum group, so the
+-- hybrid of X25519 and ML-KEM-768 is put before it. A client that doesn't
+-- know it uses the next one they share.
+-- NEEDS OPENSSL 3.5 OR NEWER, as in the image. With an older one Prosody
+-- starts but offers no TLS, so nobody can log in ("unknown elliptic curve" in
+-- the log). Before going back to such an image, take this block out.
+ssl = {
+	curveslist = { "X25519MLKEM768", "X25519", "P-384", "P-256", "P-521" };
+}
+
 allow_registration = false
 c2s_require_encryption = true
 authentication = "internal_hashed"
